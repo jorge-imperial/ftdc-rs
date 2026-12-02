@@ -199,3 +199,82 @@ fn missing_required_path_is_a_usage_error() {
     assert!(!result.status.success());
     assert!(stderr(&result).contains("--path"), "{}", stderr(&result));
 }
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn metrics_prints_names_and_writes_nothing() {
+    let input = TempDir::new("cli-metrics");
+    let output = TempDir::new("cli-metrics-out");
+    let file = input.path().join("metrics.interim");
+    std::fs::write(&file, sample_archive()).unwrap();
+
+    let result = run(&[
+        os("-p"),
+        os(&file),
+        os("-o"),
+        os(output.path()),
+        os("--metrics"),
+        os("--info"),
+    ]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(stdout(&result), "a\nx\n");
+    assert!(stderr(&result).contains("Size:"), "{}", stderr(&result));
+    assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn metrics_follow_first_seen_order_across_chunks_and_filter() {
+    let input = TempDir::new("cli-metrics-order");
+    let file = input.path().join("metrics.interim");
+    let mut bytes = common::metric_chunk(&bson::doc! { "z": 1i32, "a": 2i32 }, 2, 0, &[]);
+    bytes.extend(common::metric_chunk(
+        &bson::doc! { "m": 3i32, "z": 4i32, "ab": 5i32 },
+        3,
+        0,
+        &[],
+    ));
+    std::fs::write(&file, bytes).unwrap();
+
+    let result = run(&[os("-p"), os(&file), os("--metrics")]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(stdout(&result), "z\na\nm\nab\n");
+
+    let result = run(&[os("-p"), os(&file), os("--metrics"), os("-f"), os("^a")]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(stdout(&result), "a\nab\n");
+}
+
+#[test]
+fn metrics_for_a_directory_prints_each_name_once_and_reports_bad_ones() {
+    let input = TempDir::new("cli-metrics-dir");
+    // a and x, then a corrupt file, then x again plus n, then a and x only.
+    std::fs::write(input.path().join("metrics.a"), sample_archive()).unwrap();
+    std::fs::write(input.path().join("metrics.b"), [1u8, 2]).unwrap();
+    std::fs::write(
+        input.path().join("metrics.c"),
+        common::metric_chunk(&bson::doc! { "n": 1i64, "x": 2i32 }, 2, 0, &[]),
+    )
+    .unwrap();
+    std::fs::write(input.path().join("metrics.d"), sample_archive()).unwrap();
+
+    let result = run(&[os("-p"), os(input.path()), os("--metrics")]);
+    assert!(!result.status.success());
+    assert_eq!(stdout(&result), "a\nx\nn\n");
+    assert!(stderr(&result).contains("metrics.b"), "{}", stderr(&result));
+
+    let result = run(&[os("-p"), os(input.path()), os("--metrics"), os("-f"), os("^[nx]$")]);
+    assert_eq!(stdout(&result), "x\nn\n");
+}
+
+#[test]
+fn metrics_and_metadata_conflict() {
+    let input = TempDir::new("cli-metrics-conflict");
+    let file = input.path().join("metrics.interim");
+    std::fs::write(&file, sample_archive()).unwrap();
+    let result = run(&[os("-p"), os(&file), os("--metrics"), os("--metadata")]);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("cannot be used with"), "{}", stderr(&result));
+}

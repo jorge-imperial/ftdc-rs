@@ -17,6 +17,7 @@ Options:
   -o, --output-path <OUTPUT_PATH>  Directory the Parquet files are written into [default: ./]
   -i, --info                       Print the size and modification time of each input
   -m, --metadata                   Also write <name>.metadata.json next to each Parquet file
+      --metrics                    Print the metric names to stdout instead of writing Parquet
   -f, --filter <FILTER>            Keep metrics whose name matches this regular expression
   -h, --help                       Print help
   -V, --version                    Print version
@@ -32,6 +33,12 @@ written, when `--filter` is not a regular expression, or when a directory
 contains no `metrics.*` files. A chunk type this build does not know is
 skipped and reported at `warn` (the default log level). Set `RUST_LOG` to
 raise or quiet that.
+
+`--metrics` writes no files. It prints the metric names to stdout, one
+per line, after `--filter`. Each name appears once across all inputs:
+the first file's names in Parquet column order, then the names each
+later file adds. `--info` goes to stderr in this mode, so stdout
+holds only names. It cannot be combined with `--metadata`.
 
 `--metadata` writes relaxed extended JSON. `metadata` is every type 0
 wrapper (`_id` and `doc`) and `metadataDeltas` is every type 2 wrapper
