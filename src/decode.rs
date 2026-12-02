@@ -33,11 +33,20 @@
 //! purpose. Resetting it at each metric would swallow a run the compressor
 //! wrote as one pair.
 //!
-//! The server refuses a chunk whose `metric_count * sample_count` exceeds
-//! 1_000_000, and an inflated payload larger than 10_000_000 bytes. The
-//! product is checked before the sample vectors are allocated. The leading
-//! `uint32` of the blob is that inflated length: the zlib output has to
-//! match it, and a larger claim is rejected before inflate.
+//! The server's decompressor refuses a chunk whose `metric_count *
+//! sample_count` exceeds 1_000_000. Its compressor does not apply that
+//! limit: chunks close at 300 samples, and a MongoDB 8.0 `serverStatus`
+//! has about 5,000 metrics, so real archives hold chunks of about 1.5
+//! million. This decoder caps the reconstructed rectangle instead:
+//! `metric_count * (sample_count + 1)` `u64` samples, at most 1 GiB. The
+//! inflated size does not bound that rectangle, because a zero run of any
+//! length is two varints. The cap is checked before the sample vectors
+//! are allocated.
+//!
+//! An inflated payload larger than 10_000_000 bytes is refused, as the
+//! server does. The leading `uint32` of the blob is that inflated length:
+//! the zlib output has to match it, and a larger claim is rejected before
+//! inflate.
 //!
 //! `metric_count` is authoritative. The reference walk has to produce that
 //! many metrics. The check happens before any delta is applied, and the
@@ -62,8 +71,15 @@ use crate::varint::{RangeCursor, unpack};
 use indexmap::IndexMap;
 use zune_inflate::{DeflateDecoder, DeflateOptions};
 
-/// The server refuses a chunk whose `metric_count * sample_count` exceeds this.
-const MAX_METRIC_SAMPLES: usize = 1_000_000;
+/// Largest reconstructed chunk, in bytes: `metric_count * (sample_count + 1)`
+/// samples of 8 bytes each.
+///
+/// The server's decompressor caps `metric_count * sample_count` at
+/// 1_000_000, but its compressor writes chunks past that (5,176 metrics by
+/// 281 deltas in a MongoDB 8.0.11 archive). This cap accepts those and
+/// still refuses a header that would allocate gigabytes from a few bytes
+/// of zero runs.
+pub(crate) const MAX_CHUNK_SAMPLE_BYTES: usize = 1 << 30;
 
 /// The server refuses an inflated metric chunk larger than this.
 ///
@@ -128,9 +144,13 @@ pub(crate) fn read_header(data: &[u8]) -> Result<(usize, usize, usize), FileDeco
         u32::from_le_bytes(data[data_size..data_size + 4].try_into().unwrap()) as usize;
     let sample_count =
         u32::from_le_bytes(data[data_size + 4..data_size + 8].try_into().unwrap()) as usize;
-    if metric_count.saturating_mul(sample_count) > MAX_METRIC_SAMPLES {
+    let sample_bytes = metric_count
+        .saturating_mul(sample_count.saturating_add(1))
+        .saturating_mul(size_of::<u64>());
+    if sample_bytes > MAX_CHUNK_SAMPLE_BYTES {
         return Err(FileDecoderError::size_limit(format!(
-            "metric_count {metric_count} and sample_count {sample_count} exceed the FTDC limit"
+            "metric_count {metric_count} and sample_count {sample_count} need more than \
+             {MAX_CHUNK_SAMPLE_BYTES} bytes of samples"
         )));
     }
     Ok((data_size, metric_count, sample_count))
@@ -341,4 +361,289 @@ pub(crate) fn append_chunk(
     }
     *rows = end;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::extract_metric_meta_data;
+    use std::io::Write;
+
+    /// Inflated chunk: reference document, the two header words, then `tail`.
+    fn payload(reference: &bson::Document, metric_count: u32, sample_count: u32, tail: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        reference.to_writer(&mut out).unwrap();
+        out.extend_from_slice(&metric_count.to_le_bytes());
+        out.extend_from_slice(&sample_count.to_le_bytes());
+        out.extend_from_slice(tail);
+        out
+    }
+
+    /// The BinData blob: declared length, then zlib of `inflated`.
+    fn blob(declared: u32, inflated: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(inflated).unwrap();
+        let mut out = declared.to_le_bytes().to_vec();
+        out.extend(encoder.finish().unwrap());
+        out
+    }
+
+    fn column(values: &[Option<u64>]) -> MetricColumn {
+        MetricColumn {
+            kind: MetricKind::Int,
+            values: values.to_vec(),
+        }
+    }
+
+    #[test]
+    fn inflate_round_trips_and_checks_the_declared_length() {
+        let data = b"hello ftdc".repeat(50);
+        assert_eq!(inflate_owned(&blob(data.len() as u32, &data)).unwrap(), data);
+
+        let err = inflate_owned(&blob(data.len() as u32 + 1, &data)).unwrap_err();
+        assert!(matches!(err, FileDecoderError::Inflate(_)), "{err}");
+    }
+
+    #[test]
+    fn inflate_rejects_short_blobs_garbage_and_oversized_claims() {
+        for short in [&[][..], &[1u8][..], &[1u8, 2, 3][..]] {
+            assert!(matches!(
+                inflate_owned(short),
+                Err(FileDecoderError::Truncated(_))
+            ));
+        }
+
+        let mut garbage = 10u32.to_le_bytes().to_vec();
+        garbage.extend_from_slice(b"not a zlib stream");
+        assert!(matches!(
+            inflate_owned(&garbage),
+            Err(FileDecoderError::Inflate(_))
+        ));
+
+        let over = (MAX_UNCOMPRESSED_CHUNK as u32 + 1).to_le_bytes();
+        assert!(matches!(
+            inflate_owned(&over),
+            Err(FileDecoderError::SizeLimit(_))
+        ));
+    }
+
+    #[test]
+    fn header_reads_both_counts_after_the_reference() {
+        let reference = bson::doc! { "a": 1i32 };
+        let data = payload(&reference, 3, 7, &[]);
+        let (size, metrics, samples) = read_header(&data).unwrap();
+        assert_eq!(size, data.len() - 8);
+        assert_eq!(metrics, 3);
+        assert_eq!(samples, 7);
+    }
+
+    #[test]
+    fn header_rejects_truncation_and_tiny_lengths() {
+        assert!(matches!(read_header(&[]), Err(FileDecoderError::Truncated(_))));
+        assert!(matches!(
+            read_header(&[5, 0, 0]),
+            Err(FileDecoderError::Truncated(_))
+        ));
+
+        // Length below the BSON minimum of 5.
+        let mut tiny = 4u32.to_le_bytes().to_vec();
+        tiny.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(read_header(&tiny), Err(FileDecoderError::Truncated(_))));
+
+        // Reference present, but only four of the eight header bytes.
+        let reference = bson::doc! { "a": 1i32 };
+        let mut cut = payload(&reference, 1, 0, &[]);
+        cut.truncate(cut.len() - 4);
+        assert!(matches!(read_header(&cut), Err(FileDecoderError::Truncated(_))));
+
+        // A document length that points past the buffer.
+        let mut lying = 1_000u32.to_le_bytes().to_vec();
+        lying.extend_from_slice(&[0u8; 20]);
+        assert!(matches!(read_header(&lying), Err(FileDecoderError::Truncated(_))));
+    }
+
+    #[test]
+    fn header_enforces_the_sample_byte_cap() {
+        let reference = bson::doc! { "a": 1i32 };
+        // A real MongoDB 8.0.11 chunk. Past the server decompressor's
+        // 1_000_000 product, and written by the server anyway.
+        let real = payload(&reference, 5_176, 281, &[]);
+        assert!(read_header(&real).is_ok());
+
+        // 2^27 samples of 8 bytes is exactly 1 GiB.
+        let max_samples = (MAX_CHUNK_SAMPLE_BYTES / 8) as u32;
+        let at_limit = payload(&reference, 1, max_samples - 1, &[]);
+        assert!(read_header(&at_limit).is_ok());
+        let over = payload(&reference, 1, max_samples, &[]);
+        let err = read_header(&over).unwrap_err();
+        assert!(matches!(err, FileDecoderError::SizeLimit(_)), "{err}");
+        assert!(err.to_string().contains("1073741824"), "{err}");
+
+        // One metric, four billion samples: a few bytes of zero runs
+        // would otherwise reserve 32 GB.
+        let wide = payload(&reference, 1, u32::MAX - 1, &[]);
+        assert!(matches!(read_header(&wide), Err(FileDecoderError::SizeLimit(_))));
+
+        // The product must not overflow into a small number.
+        let huge = payload(&reference, u32::MAX, u32::MAX, &[]);
+        assert!(matches!(read_header(&huge), Err(FileDecoderError::SizeLimit(_))));
+    }
+
+    #[test]
+    fn metric_count_mismatch_names_both_ends_of_the_walk() {
+        let reference = bson::doc! { "first": 1i32, "middle": 2i32, "last": 3i32 };
+        let data = payload(&reference, 2, 0, &[]);
+        let mut metrics = extract_metric_meta_data(&data).unwrap();
+        let err = extract_all_metrics_from_buffer(&mut metrics, &data, &mut |_| true).unwrap_err();
+        match err {
+            FileDecoderError::MetricCount {
+                extracted,
+                header,
+                first,
+                last,
+            } => {
+                assert_eq!(extracted, 3);
+                assert_eq!(header, 2);
+                assert_eq!(first, "first");
+                assert_eq!(last, "last");
+            }
+            other => panic!("expected MetricCount, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_walk_reports_none_in_the_mismatch() {
+        let reference = bson::doc! { "s": "only a string" };
+        let data = payload(&reference, 1, 0, &[]);
+        let mut metrics = extract_metric_meta_data(&data).unwrap();
+        let err = extract_all_metrics_from_buffer(&mut metrics, &data, &mut |_| true).unwrap_err();
+        assert!(err.to_string().contains("(none)"), "{err}");
+    }
+
+    #[test]
+    fn rejected_metrics_still_consume_their_deltas() {
+        // a: deltas [1, 2], b: deltas [10, 20]. Column-major.
+        let reference = bson::doc! { "a": 0i64, "b": 100i64 };
+        let data = payload(&reference, 2, 2, &[1, 2, 10, 20]);
+        let mut metrics = extract_metric_meta_data(&data).unwrap();
+        let mut asked = Vec::new();
+        let height = extract_all_metrics_from_buffer(&mut metrics, &data, &mut |name| {
+            asked.push(name.to_string());
+            name == "b"
+        })
+        .unwrap();
+        assert_eq!(height, 3);
+        assert_eq!(asked, ["a", "b"], "keep runs once per metric, in walk order");
+        assert_eq!(metrics[0].data, None);
+        assert_eq!(metrics[1].data, Some(vec![100, 110, 130]));
+    }
+
+    #[test]
+    fn decode_one_chunk_returns_kinds_in_walk_order() {
+        let reference = bson::doc! { "d": 1.5, "i": 2i32, "b": false };
+        let data = payload(&reference, 3, 1, &[1, 1, 1]);
+        let (height, columns) = decode_one_chunk(data, &mut |_| true).unwrap();
+        assert_eq!(height, 2);
+        assert_eq!(
+            columns,
+            vec![
+                ("d".to_string(), MetricKind::Double, vec![1, 2]),
+                ("i".to_string(), MetricKind::Int, vec![2, 3]),
+                ("b".to_string(), MetricKind::Bool, vec![0, 1]),
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_one_chunk_rejects_a_reference_that_does_not_parse() {
+        let mut data = 9u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&[0xff; 13]);
+        assert!(decode_one_chunk(data, &mut |_| true).is_err());
+    }
+
+    #[test]
+    fn append_chunk_pads_new_and_missing_metrics_with_nulls() {
+        let mut merged = IndexMap::new();
+        let mut rows = 0;
+        append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![("a".into(), MetricKind::Int, vec![1, 2])],
+            2,
+        )
+        .unwrap();
+        append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![("b".into(), MetricKind::Int, vec![3])],
+            1,
+        )
+        .unwrap();
+        append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![
+                ("b".into(), MetricKind::Int, vec![4, 5]),
+                ("a".into(), MetricKind::Int, vec![6, 7]),
+            ],
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(rows, 5);
+        assert_eq!(merged.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(merged["a"], column(&[Some(1), Some(2), None, Some(6), Some(7)]));
+        assert_eq!(merged["b"], column(&[None, None, Some(3), Some(4), Some(5)]));
+    }
+
+    #[test]
+    fn append_chunk_with_no_columns_still_advances_rows() {
+        // Every metric filtered out: the chunk still occupies its rows.
+        let mut merged = IndexMap::new();
+        let mut rows = 0;
+        append_chunk(&mut merged, &mut rows, vec![], 3).unwrap();
+        assert_eq!(rows, 3);
+        append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![("x".into(), MetricKind::Int, vec![9])],
+            1,
+        )
+        .unwrap();
+        assert_eq!(merged["x"], column(&[None, None, None, Some(9)]));
+    }
+
+    #[test]
+    fn append_chunk_rejects_ragged_columns_and_kind_changes() {
+        let mut merged = IndexMap::new();
+        let mut rows = 0;
+        let err = append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![("a".into(), MetricKind::Int, vec![1])],
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FileDecoderError::Ragged(_)), "{err}");
+
+        let mut merged = IndexMap::new();
+        let mut rows = 0;
+        append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![("t".into(), MetricKind::Date, vec![1])],
+            1,
+        )
+        .unwrap();
+        let err = append_chunk(
+            &mut merged,
+            &mut rows,
+            vec![("t".into(), MetricKind::Int, vec![2])],
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FileDecoderError::Format(_)), "{err}");
+        assert!(err.to_string().contains("date"), "{err}");
+    }
 }

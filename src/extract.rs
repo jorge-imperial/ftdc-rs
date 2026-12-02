@@ -417,3 +417,251 @@ pub(crate) fn extract_metric_meta_data(buffer: &[u8]) -> Result<Vec<MetricData>,
         Err(e) => Err(FileDecoderError::format(e.to_string())),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bson::{Binary, Decimal128, Regex, Timestamp, doc, spec::BinarySubtype};
+
+    fn walk(document: Document) -> Vec<(String, u64, MetricKind)> {
+        let mut out = Vec::new();
+        extract_metric_data_from_doc("", document, &mut out);
+        out.into_iter()
+            .map(|metric| (metric.name, metric.initial, metric.kind))
+            .collect()
+    }
+
+    fn decimal(text: &str) -> Decimal128 {
+        text.parse().unwrap_or_else(|_| panic!("{text} parses"))
+    }
+
+    #[test]
+    fn kind_names_are_stable() {
+        let names: Vec<&str> = [
+            MetricKind::Double,
+            MetricKind::Int,
+            MetricKind::Decimal,
+            MetricKind::Bool,
+            MetricKind::Date,
+            MetricKind::TimestampSeconds,
+            MetricKind::TimestampIncrement,
+        ]
+        .into_iter()
+        .map(MetricKind::as_str)
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "double",
+                "int",
+                "decimal",
+                "bool",
+                "date",
+                "timestampSeconds",
+                "timestampIncrement"
+            ]
+        );
+    }
+
+    #[test]
+    fn metric_path_joins_with_a_dot_only_below_the_root() {
+        assert_eq!(metric_path("", "a"), "a");
+        assert_eq!(metric_path("a", "b"), "a.b");
+        assert_eq!(metric_path("a.b", "0"), "a.b.0");
+        // A root name starting with a dot keeps it.
+        assert_eq!(metric_path("", ".x"), ".x");
+    }
+
+    #[test]
+    fn non_numeric_types_are_skipped() {
+        let document = doc! {
+            "string": "s",
+            "oid": bson::oid::ObjectId::from_bytes([1; 12]),
+            "null": bson::Bson::Null,
+            "binary": Binary { subtype: BinarySubtype::Generic, bytes: vec![1, 2] },
+            "regex": Regex { pattern: "a".try_into().unwrap(), options: "i".try_into().unwrap() },
+            "js": bson::Bson::JavaScriptCode("x".into()),
+            "symbol": bson::Bson::Symbol("y".into()),
+            "undefined": bson::Bson::Undefined,
+            "min": bson::Bson::MinKey,
+            "max": bson::Bson::MaxKey,
+            "empty_doc": {},
+            "empty_array": [],
+            "kept": 1i32,
+        };
+        assert_eq!(walk(document), [("kept".to_string(), 1, MetricKind::Int)]);
+    }
+
+    #[test]
+    fn integers_keep_their_int64_bit_pattern() {
+        let got = walk(doc! {
+            "neg32": -1i32,
+            "min32": i32::MIN,
+            "neg64": -2i64,
+            "max64": i64::MAX,
+            "f": false,
+            "t": true,
+            "before_epoch": bson::DateTime::from_millis(-5),
+        });
+        assert_eq!(
+            got,
+            [
+                ("neg32".to_string(), u64::MAX, MetricKind::Int),
+                ("min32".to_string(), i64::from(i32::MIN) as u64, MetricKind::Int),
+                ("neg64".to_string(), (-2i64) as u64, MetricKind::Int),
+                ("max64".to_string(), i64::MAX as u64, MetricKind::Int),
+                ("f".to_string(), 0, MetricKind::Bool),
+                ("t".to_string(), 1, MetricKind::Bool),
+                ("before_epoch".to_string(), (-5i64) as u64, MetricKind::Date),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_arrays_and_documents_build_dotted_paths() {
+        let got: Vec<String> = walk(doc! {
+            "m": [[1i32, 2i32], [3i32]],
+            "outer": { "inner": { "leaf": 1i32 }, "list": [{ "x": 1i32 }, "skip", 2i32] },
+            "ts": [Timestamp { time: 1, increment: 2 }],
+        })
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+        assert_eq!(
+            got,
+            [
+                "m.0.0",
+                "m.0.1",
+                "m.1.0",
+                "outer.inner.leaf",
+                "outer.list.0.x",
+                "outer.list.2",
+                "ts.0_time",
+                "ts.0_increment",
+            ]
+        );
+    }
+
+    #[test]
+    fn timestamp_extremes_are_unsigned() {
+        let got = walk(doc! { "ts": Timestamp { time: u32::MAX, increment: u32::MAX } });
+        assert_eq!(got[0].1, u32::MAX as u64);
+        assert_eq!(got[1].1, u32::MAX as u64);
+    }
+
+    #[test]
+    fn decimal_bit_walk_matches_the_text_rule() {
+        for text in [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "9.99",
+            "-9.99",
+            "0.0001",
+            "123456789.987654321",
+            "1E+18",
+            "9.223372036854775807E+18",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "1E+6111",
+            "-1E+6111",
+            "1E-6176",
+            "9999999999999999999999999999999999",
+            "-9999999999999999999999999999999999E-20",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+        ] {
+            assert_eq!(
+                decimal128_to_metric(&decimal(text)) as i64,
+                decimal_text_to_i64(text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_saturates_and_truncates_toward_zero() {
+        let metric = |text: &str| decimal128_to_metric(&decimal(text)) as i64;
+        assert_eq!(metric("9.99"), 9);
+        assert_eq!(metric("-9.99"), -9);
+        assert_eq!(metric("-0.5"), 0);
+        assert_eq!(metric("9223372036854775807"), i64::MAX);
+        assert_eq!(metric("9223372036854775808"), i64::MAX);
+        assert_eq!(metric("-9223372036854775808"), i64::MIN);
+        assert_eq!(metric("-9223372036854775809"), i64::MIN);
+        assert_eq!(metric("1E+6111"), i64::MAX);
+        assert_eq!(metric("-1E+6111"), i64::MIN);
+    }
+
+    #[test]
+    fn decimal_specials_from_raw_bits() {
+        let from_high_byte = |high: u8| {
+            let mut bytes = [0u8; 16];
+            bytes[15] = high;
+            decimal128_to_metric(&Decimal128::from_bytes(bytes)) as i64
+        };
+        assert_eq!(from_high_byte(0x7c), 0, "NaN");
+        assert_eq!(from_high_byte(0xfc), 0, "negative NaN");
+        assert_eq!(from_high_byte(0x7e), 0, "signalling NaN");
+        assert_eq!(from_high_byte(0x78), i64::MAX, "+Infinity");
+        assert_eq!(from_high_byte(0xf8), i64::MIN, "-Infinity");
+    }
+
+    #[test]
+    fn non_canonical_coefficients_are_zero() {
+        // Combination field `11`: the coefficient is at least 2^113,
+        // which is past 10^34 - 1. The format says that is zero.
+        let mut bytes = [0u8; 16];
+        bytes[15] = 0x60;
+        bytes[0] = 1;
+        assert_eq!(decimal128_to_metric(&Decimal128::from_bytes(bytes)), 0);
+
+        // Combination field `0x`, exponent 0, every coefficient bit set.
+        let base = u128::from_le_bytes(decimal("0").bytes());
+        let wide = base | ((1u128 << 113) - 1);
+        assert_eq!(
+            decimal128_to_metric(&Decimal128::from_bytes(wide.to_le_bytes())),
+            0
+        );
+    }
+
+    #[test]
+    fn decimal_walk_uses_the_decimal_kind() {
+        let got = walk(doc! { "d": decimal("-3.7") });
+        assert_eq!(got, [("d".to_string(), (-3i64) as u64, MetricKind::Decimal)]);
+    }
+
+    #[test]
+    fn text_helper_rejects_malformed_strings() {
+        for text in ["", "abc", "1.2.3", "1E", "1Ex", ".5"] {
+            assert_eq!(decimal_text_to_i64(text), 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn meta_data_reads_only_the_reference_document() {
+        let mut buffer = Vec::new();
+        doc! { "a": 1i32, "b": 2i64 }.to_writer(&mut buffer).unwrap();
+        buffer.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0]);
+        let metrics = extract_metric_meta_data(&buffer).unwrap();
+        let names: Vec<&str> = metrics.iter().map(|metric| metric.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(metrics.iter().all(|metric| metric.data.is_none()));
+    }
+
+    #[test]
+    fn meta_data_of_garbage_is_a_format_error() {
+        assert!(matches!(
+            extract_metric_meta_data(&[1, 2, 3]),
+            Err(FileDecoderError::Format(_))
+        ));
+        assert!(matches!(
+            extract_metric_meta_data(&[]),
+            Err(FileDecoderError::Format(_))
+        ));
+    }
+}
