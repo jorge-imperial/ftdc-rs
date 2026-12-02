@@ -309,9 +309,9 @@ impl Archive {
         let path = path.as_ref();
         let mut body = self.sidecar_preamble();
         let Some(object) = body.as_object_mut() else {
-            return Err(FileDecoderError::format(format!(
-                "metadata sidecar preamble is not a JSON object"
-            )));
+            return Err(FileDecoderError::format(
+                "metadata sidecar preamble is not a JSON object".to_string(),
+            ));
         };
         let names: Vec<&str> = metrics.keys().map(String::as_str).collect();
         let kinds: serde_json::Map<String, serde_json::Value> = metrics
