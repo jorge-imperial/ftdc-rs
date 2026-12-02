@@ -75,8 +75,7 @@ pub enum FileDecoderError {
     Ragged(String),
 
     /// A layout problem that is not one of the cases above: a BSON document
-    /// that does not parse, a wrapper field of the wrong type, or a metric
-    /// whose kind changes between chunks.
+    /// that does not parse, or a wrapper field of the wrong type.
     #[error("{0}")]
     Format(String),
 }

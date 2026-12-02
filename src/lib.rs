@@ -1045,8 +1045,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The kind is fixed by the chunk that introduces the name. int32 and
-    /// int64 are both `int`. A double under the same name is a different rule.
+    /// The kind comes from the chunk that introduces the name. int32 and
+    /// int64 are both `int`. A double under the same name in a later chunk
+    /// is valid FTDC, and the column becomes `number`.
     #[test]
     fn metric_kind_follows_the_reference_field() {
         let path = write_one_chunk(
@@ -1069,9 +1070,9 @@ mod tests {
         bytes.extend(std::fs::read(&second).unwrap());
         let path = std::env::temp_dir().join(format!("ftdc-rs-kind-{}.bin", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let err = Archive::open(&path).unwrap().decode(|_| true).unwrap_err();
-        assert!(err.to_string().contains("double"), "{err}");
-        assert!(err.to_string().contains("int"), "{err}");
+        let series = Archive::open(&path).unwrap().decode(|_| true).unwrap();
+        assert_eq!(series["n"].kind, MetricKind::Number);
+        assert_eq!(series["n"].values, vec![Some(1), Some(1)]);
         let _ = std::fs::remove_file(&first);
         let _ = std::fs::remove_file(&second);
         let _ = std::fs::remove_file(&path);

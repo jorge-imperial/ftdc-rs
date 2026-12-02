@@ -309,9 +309,9 @@ impl Archive {
         let path = path.as_ref();
         let mut body = self.sidecar_preamble();
         let Some(object) = body.as_object_mut() else {
-            return Err(FileDecoderError::format(format!(
-                "metadata sidecar preamble is not a JSON object"
-            )));
+            return Err(FileDecoderError::format(
+                "metadata sidecar preamble is not a JSON object".to_string(),
+            ));
         };
         let names: Vec<&str> = metrics.keys().map(String::as_str).collect();
         let kinds: serde_json::Map<String, serde_json::Value> = metrics
@@ -479,5 +479,300 @@ fn metric_blob(doc: &Document) -> Result<Vec<u8>, FileDecoderError> {
         None => Err(FileDecoderError::format(format!(
             "'data' key not found in an FTDC metric chunk"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bson::doc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_file(bytes: &[u8]) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ftdc-rs-archive-{}-{}.bin",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn open_docs(documents: &[Document]) -> Result<Archive, FileDecoderError> {
+        let mut bytes = Vec::new();
+        for document in documents {
+            document.to_writer(&mut bytes).unwrap();
+        }
+        let path = temp_file(&bytes);
+        let result = Archive::open(&path);
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    fn read_one(bytes: &[u8]) -> Result<Option<Document>, FileDecoderError> {
+        let mut reader = bytes;
+        read_length_prefixed_document(&mut reader, Path::new("mem"))
+    }
+
+    #[test]
+    fn framing_reads_documents_back_to_back_and_stops_cleanly() {
+        let mut bytes = Vec::new();
+        doc! { "a": 1i32 }.to_writer(&mut bytes).unwrap();
+        doc! { "b": 2i32 }.to_writer(&mut bytes).unwrap();
+        let mut reader = bytes.as_slice();
+        let path = Path::new("mem");
+        let first = read_length_prefixed_document(&mut reader, path)
+            .unwrap()
+            .unwrap();
+        let second = read_length_prefixed_document(&mut reader, path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.get_i32("a").unwrap(), 1);
+        assert_eq!(second.get_i32("b").unwrap(), 2);
+        assert!(
+            read_length_prefixed_document(&mut reader, path)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn framing_rejects_small_negative_and_oversized_lengths() {
+        for length in [0i32, 4, -1, i32::MIN] {
+            let err = read_one(&length.to_le_bytes()).unwrap_err();
+            assert!(
+                matches!(err, FileDecoderError::Truncated(_)),
+                "{length}: {err}"
+            );
+        }
+        let err = read_one(&(MAX_FRAMED_DOCUMENT as i32 + 1).to_le_bytes()).unwrap_err();
+        assert!(matches!(err, FileDecoderError::SizeLimit(_)), "{err}");
+    }
+
+    #[test]
+    fn framing_reports_a_body_that_does_not_parse() {
+        // Length 8, then an element type byte that BSON does not define.
+        let bytes = [8u8, 0, 0, 0, 0xee, b'k', 0, 0];
+        let err = read_one(&bytes).unwrap_err();
+        assert!(matches!(err, FileDecoderError::Format(_)), "{err}");
+    }
+
+    /// A reader that hands out one byte per call and an `Interrupted`
+    /// error before each byte. The length read has to retry and assemble.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupt {
+                self.interrupt = false;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            self.interrupt = true;
+            if self.bytes.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.bytes[0];
+            self.bytes = &self.bytes[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn framing_survives_short_reads_and_interrupts() {
+        let mut bytes = Vec::new();
+        doc! { "n": 42i64 }.to_writer(&mut bytes).unwrap();
+        let mut reader = Trickle {
+            bytes: &bytes,
+            interrupt: true,
+        };
+        let document = read_length_prefixed_document(&mut reader, Path::new("mem"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(document.get_i64("n").unwrap(), 42);
+    }
+
+    #[test]
+    fn chunk_type_accepts_int32_and_fitting_int64() {
+        assert_eq!(chunk_type_of(&doc! { "type": 1i32 }).unwrap(), 1);
+        assert_eq!(chunk_type_of(&doc! { "type": 2i64 }).unwrap(), 2);
+        assert_eq!(chunk_type_of(&doc! { "type": -3i64 }).unwrap(), -3);
+    }
+
+    #[test]
+    fn chunk_type_rejects_missing_wide_and_wrong_types() {
+        for document in [
+            doc! {},
+            doc! { "type": (i32::MAX as i64) + 1 },
+            doc! { "type": "1" },
+            doc! { "type": 1.0 },
+        ] {
+            let err = chunk_type_of(&document).unwrap_err();
+            assert!(
+                matches!(err, FileDecoderError::ChunkType(_)),
+                "{document}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_count_widths_and_errors() {
+        assert_eq!(metadata_count(&doc! { "count": 3i32 }).unwrap(), 3);
+        assert_eq!(
+            metadata_count(&doc! { "count": i64::MAX }).unwrap(),
+            i64::MAX
+        );
+        assert!(matches!(
+            metadata_count(&doc! {}),
+            Err(FileDecoderError::Format(_))
+        ));
+        assert!(matches!(
+            metadata_count(&doc! { "count": "0" }),
+            Err(FileDecoderError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn wrapper_payloads_must_have_the_right_type() {
+        assert!(embedded_doc(&doc! { "doc": { "a": 1i32 } }, "doc", "metadata").is_ok());
+        let err = embedded_doc(&doc! { "doc": 1i32 }, "doc", "metadata").unwrap_err();
+        assert!(err.to_string().contains("expected a document"), "{err}");
+        let err = embedded_doc(&doc! {}, "doc", "metadata delta").unwrap_err();
+        assert!(err.to_string().contains("metadata delta"), "{err}");
+
+        let blob = bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![1, 2, 3],
+        };
+        assert_eq!(metric_blob(&doc! { "data": blob }).unwrap(), vec![1, 2, 3]);
+        assert!(matches!(
+            metric_blob(&doc! { "data": "bytes" }),
+            Err(FileDecoderError::Format(_))
+        ));
+        assert!(matches!(
+            metric_blob(&doc! {}),
+            Err(FileDecoderError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_wrappers_fail_the_open() {
+        let cases = [
+            doc! { "doc": {} },
+            doc! { "type": "0", "doc": {} },
+            doc! { "type": 0i32 },
+            doc! { "type": 0i32, "doc": [] },
+            doc! { "type": 1i32 },
+            doc! { "type": 1i32, "data": 5i32 },
+            doc! { "type": 2i32, "doc": {} },
+            doc! { "type": 2i32, "count": 0i32 },
+        ];
+        for document in cases {
+            assert!(open_docs(&[document.clone()]).is_err(), "{document}");
+        }
+    }
+
+    #[test]
+    fn open_keeps_ids_and_chunk_order() {
+        let blob = |byte: u8| bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![byte],
+        };
+        let archive = open_docs(&[
+            doc! { "type": 1i32, "_id": 10i32, "data": blob(1) },
+            doc! { "type": 0i32, "doc": { "h": 1i32 } },
+            doc! { "type": 1i32, "data": blob(2) },
+            doc! { "type": 7i64 },
+            doc! { "type": 7i32 },
+        ])
+        .unwrap();
+        assert_eq!(archive.document_count, 5);
+        assert_eq!(archive.chunks.len(), 2);
+        assert_eq!(archive.chunks[0].bytes, vec![1]);
+        assert_eq!(archive.chunks[0].id, Some(Bson::Int32(10)));
+        assert_eq!(archive.chunks[1].bytes, vec![2]);
+        assert_eq!(archive.chunks[1].id, None);
+        assert_eq!(archive.metadata[0].id, None);
+        assert_eq!(archive.skipped_chunk_types, vec![7, 7]);
+    }
+
+    #[test]
+    fn open_of_a_directory_is_an_io_error() {
+        let err = Archive::open(std::env::temp_dir()).unwrap_err();
+        assert!(matches!(err, FileDecoderError::Io { .. }), "{err}");
+    }
+
+    #[test]
+    fn decode_of_an_empty_archive_is_empty() {
+        let archive = open_docs(&[]).unwrap();
+        assert!(archive.decode(|_| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sidecar_writes_null_ids_and_column_order() {
+        let archive = Archive {
+            metadata: vec![MetadataDocument {
+                id: None,
+                doc: doc! { "oid": bson::oid::ObjectId::from_bytes([0xab; 12]) },
+            }],
+            metadata_deltas: vec![MetadataDelta {
+                id: Some(Bson::Timestamp(bson::Timestamp {
+                    time: 1,
+                    increment: 2,
+                })),
+                count: 5,
+                doc: doc! { "big": i64::MAX },
+            }],
+            document_count: 2,
+            skipped_chunk_types: vec![],
+            chunks: vec![],
+        };
+        let mut metrics = IndexMap::new();
+        for (name, kind) in [
+            ("z", crate::MetricKind::Double),
+            ("a", crate::MetricKind::TimestampSeconds),
+        ] {
+            metrics.insert(
+                name.to_string(),
+                MetricColumn {
+                    kind,
+                    values: vec![],
+                },
+            );
+        }
+
+        let path = temp_file(&[]);
+        archive.write_sidecar(&metrics, &path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(json["metadata"][0]["_id"].is_null());
+        assert_eq!(
+            json["metadata"][0]["doc"]["oid"]["$oid"],
+            "abababababababababababab"
+        );
+        assert_eq!(json["metadataDeltas"][0]["_id"]["$timestamp"]["t"], 1);
+        assert_eq!(json["metadataDeltas"][0]["_id"]["$timestamp"]["i"], 2);
+        assert_eq!(json["metadataDeltas"][0]["count"], 5);
+        assert_eq!(json["metadataDeltas"][0]["doc"]["big"], i64::MAX);
+        assert_eq!(json["metrics"], serde_json::json!(["z", "a"]));
+        assert_eq!(json["metricTypes"]["z"], "double");
+        assert_eq!(json["metricTypes"]["a"], "timestampSeconds");
+        assert_eq!(json["skippedChunkTypes"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn sidecar_to_a_missing_directory_is_an_io_error() {
+        let archive = open_docs(&[]).unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("ftdc-rs-no-such-dir-{}", std::process::id()))
+            .join("out.json");
+        let err = archive.write_sidecar(&IndexMap::new(), &path).unwrap_err();
+        assert!(matches!(err, FileDecoderError::Io { .. }), "{err}");
+        assert!(err.to_string().starts_with("failed to write"), "{err}");
     }
 }

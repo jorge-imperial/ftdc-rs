@@ -85,3 +85,79 @@ pub(crate) fn write_parquet(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::MetricKind;
+
+    fn column(values: Vec<Option<u64>>) -> MetricColumn {
+        MetricColumn {
+            kind: MetricKind::Int,
+            values,
+        }
+    }
+
+    #[test]
+    fn empty_map_is_an_empty_frame() {
+        let df = metrics_to_dataframe(IndexMap::new()).unwrap();
+        assert_eq!(df.width(), 0);
+        assert_eq!(df.height(), 0);
+    }
+
+    #[test]
+    fn full_u64_range_survives_the_frame() {
+        let mut metrics = IndexMap::new();
+        metrics.insert("n".to_string(), column(vec![Some(0), Some(u64::MAX), None]));
+        let df = metrics_to_dataframe(metrics).unwrap();
+        let values = df.column("n").unwrap().u64().unwrap();
+        assert_eq!(values.get(0), Some(0));
+        assert_eq!(values.get(1), Some(u64::MAX));
+        assert_eq!(values.get(2), None);
+    }
+
+    #[test]
+    fn ragged_columns_are_rejected_whichever_is_shorter() {
+        let mut metrics = IndexMap::new();
+        metrics.insert("short".to_string(), column(vec![Some(1)]));
+        metrics.insert("long".to_string(), column(vec![Some(1), Some(2)]));
+        let err = metrics_to_dataframe(metrics).unwrap_err();
+        assert!(matches!(err, FileDecoderError::Ragged(_)), "{err}");
+        assert!(err.to_string().contains("short"), "{err}");
+    }
+
+    #[test]
+    fn written_parquet_reads_back_with_nulls() {
+        let path =
+            std::env::temp_dir().join(format!("ftdc-rs-export-{}.parquet", std::process::id()));
+        let mut metrics = IndexMap::new();
+        metrics.insert("b".to_string(), column(vec![Some(7), None]));
+        metrics.insert("a".to_string(), column(vec![None, Some(u64::MAX)]));
+        write_parquet(metrics, &path).unwrap();
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        let frame = ParquetReader::new(&mut file).finish().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let names: Vec<String> = frame
+            .get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(names, ["b", "a"]);
+        assert_eq!(frame.column("b").unwrap().u64().unwrap().get(1), None);
+        assert_eq!(
+            frame.column("a").unwrap().u64().unwrap().get(1),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn unwritable_path_is_an_io_error() {
+        let path = std::env::temp_dir()
+            .join(format!("ftdc-rs-missing-{}", std::process::id()))
+            .join("x.parquet");
+        let err = write_parquet(IndexMap::new(), &path).unwrap_err();
+        assert!(matches!(err, FileDecoderError::Io { .. }), "{err}");
+        assert!(err.to_string().starts_with("failed to create"), "{err}");
+    }
+}

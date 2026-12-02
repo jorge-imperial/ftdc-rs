@@ -2,7 +2,9 @@ use clap::Parser;
 use ftdc_rs::Archive;
 use regex::Regex;
 use std::fs;
-use std::io;
+use indexmap::IndexSet;
+use std::collections::HashSet;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -35,8 +37,18 @@ struct Args {
     /// The sidecar is relaxed extended JSON: every type 0 wrapper
     /// (`_id` and `doc`) and every type 2 wrapper (`_id`, `count`, and
     /// `doc`), in file order.
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "metrics")]
     metadata: bool,
+
+    /// Print the metric names to stdout instead of writing Parquet.
+    ///
+    /// One name per line, each name once across every input. The order is
+    /// the Parquet column order of the first file, then names that later
+    /// files add, in their column order. `--filter` applies. No files are
+    /// written. Progress and `--info` go to stderr so stdout holds only
+    /// the names.
+    #[arg(long)]
+    metrics: bool,
 
     /// Keep metrics whose name matches this regular expression.
     #[arg(short, long)]
@@ -94,20 +106,45 @@ fn metadata_output(parquet: &Path) -> PathBuf {
     parquet.with_file_name(format!("{stem}.metadata.json"))
 }
 
-fn display_file_info(file_path: &Path) -> io::Result<()> {
-    println!("File: {}", file_path.display());
+fn display_file_info(out: &mut dyn Write, file_path: &Path) -> io::Result<()> {
+    writeln!(out, "File: {}", file_path.display())?;
 
     let metadata = fs::metadata(file_path)?;
-    println!("Size: {} bytes", metadata.len());
+    writeln!(out, "Size: {} bytes", metadata.len())?;
 
-    if let Ok(modified) = metadata.modified() {
-        if let Ok(duration) = modified.duration_since(SystemTime::UNIX_EPOCH) {
-            println!("Last modified: {} seconds since epoch", duration.as_secs());
-        }
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(SystemTime::UNIX_EPOCH)
+    {
+        writeln!(
+            out,
+            "Last modified: {} seconds since epoch",
+            duration.as_secs()
+        )?;
     }
 
-    println!("-----------------------------------");
+    writeln!(out, "-----------------------------------")?;
     Ok(())
+}
+
+/// Metric names of one archive, in Parquet column order.
+///
+/// `keep` is called once per metric per chunk, in walk order, which is
+/// the order `decode` first records a name. Returning `false` means no
+/// samples are stored: only the names are kept. Decoding still checks
+/// every chunk, so a broken file fails here as it would in the export.
+fn metric_names(
+    path: &Path,
+    filter: Option<&Regex>,
+) -> Result<IndexSet<String>, ftdc_rs::FileDecoderError> {
+    let archive = Archive::open(path)?;
+    let mut names = IndexSet::new();
+    archive.decode(|name| {
+        if filter.is_none_or(|expression| expression.is_match(name)) && !names.contains(name) {
+            names.insert(name.to_string());
+        }
+        false
+    })?;
+    Ok(names)
 }
 
 fn main() -> ExitCode {
@@ -140,10 +177,15 @@ fn main() -> ExitCode {
         }
     };
 
+    // Output metrics in file and exit.
+    if args.metrics {
+        return print_metrics(&files, filter.as_ref(), args.info);
+    }
+
     let mut failed = false;
     for file_name in &files {
         if args.info
-            && let Err(error) = display_file_info(file_name)
+            && let Err(error) = display_file_info(&mut io::stdout(), file_name)
         {
             log::error!("{error}");
             failed = true;
@@ -173,6 +215,55 @@ fn main() -> ExitCode {
                 log::error!("failed to write {}: {error}", out_file.display());
                 failed = true;
             }
+        }
+    }
+
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `--metrics`: names to stdout, everything else to stderr.
+///
+/// A name is printed the first time any file has it. Each file's new
+/// names are written as soon as that file is decoded. A file that fails is logged and skipped, and the exit status is a
+/// failure, as in the Parquet path. A closed stdout (`| head`) ends the
+/// run quietly.
+fn print_metrics(files: &[PathBuf], filter: Option<&Regex>, info: bool) -> ExitCode {
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut failed = false;
+    let mut printed: HashSet<String> = HashSet::new();
+    for file_name in files {
+        if info && let Err(error) = display_file_info(&mut io::stderr(), file_name) {
+            log::error!("{error}");
+            failed = true;
+        }
+        let names = match metric_names(file_name, filter) {
+            Ok(names) => names,
+            Err(error) => {
+                log::error!("failed to read {}: {error}", file_name.display());
+                failed = true;
+                continue;
+            }
+        };
+        let write = || -> io::Result<()> {
+            for name in names {
+                if !printed.contains(&name) {
+                    writeln!(out, "{name}")?;
+                    printed.insert(name);
+                }
+            }
+            out.flush()
+        };
+        if let Err(error) = write() {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                break;
+            }
+            log::error!("failed to write to stdout: {error}");
+            return ExitCode::FAILURE;
         }
     }
 
