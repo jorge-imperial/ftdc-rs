@@ -522,18 +522,29 @@ mod tests {
         doc! { "b": 2i32 }.to_writer(&mut bytes).unwrap();
         let mut reader = bytes.as_slice();
         let path = Path::new("mem");
-        let first = read_length_prefixed_document(&mut reader, path).unwrap().unwrap();
-        let second = read_length_prefixed_document(&mut reader, path).unwrap().unwrap();
+        let first = read_length_prefixed_document(&mut reader, path)
+            .unwrap()
+            .unwrap();
+        let second = read_length_prefixed_document(&mut reader, path)
+            .unwrap()
+            .unwrap();
         assert_eq!(first.get_i32("a").unwrap(), 1);
         assert_eq!(second.get_i32("b").unwrap(), 2);
-        assert!(read_length_prefixed_document(&mut reader, path).unwrap().is_none());
+        assert!(
+            read_length_prefixed_document(&mut reader, path)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn framing_rejects_small_negative_and_oversized_lengths() {
         for length in [0i32, 4, -1, i32::MIN] {
             let err = read_one(&length.to_le_bytes()).unwrap_err();
-            assert!(matches!(err, FileDecoderError::Truncated(_)), "{length}: {err}");
+            assert!(
+                matches!(err, FileDecoderError::Truncated(_)),
+                "{length}: {err}"
+            );
         }
         let err = read_one(&(MAX_FRAMED_DOCUMENT as i32 + 1).to_le_bytes()).unwrap_err();
         assert!(matches!(err, FileDecoderError::SizeLimit(_)), "{err}");
@@ -600,15 +611,24 @@ mod tests {
             doc! { "type": 1.0 },
         ] {
             let err = chunk_type_of(&document).unwrap_err();
-            assert!(matches!(err, FileDecoderError::ChunkType(_)), "{document}: {err}");
+            assert!(
+                matches!(err, FileDecoderError::ChunkType(_)),
+                "{document}: {err}"
+            );
         }
     }
 
     #[test]
     fn metadata_count_widths_and_errors() {
         assert_eq!(metadata_count(&doc! { "count": 3i32 }).unwrap(), 3);
-        assert_eq!(metadata_count(&doc! { "count": i64::MAX }).unwrap(), i64::MAX);
-        assert!(matches!(metadata_count(&doc! {}), Err(FileDecoderError::Format(_))));
+        assert_eq!(
+            metadata_count(&doc! { "count": i64::MAX }).unwrap(),
+            i64::MAX
+        );
+        assert!(matches!(
+            metadata_count(&doc! {}),
+            Err(FileDecoderError::Format(_))
+        ));
         assert!(matches!(
             metadata_count(&doc! { "count": "0" }),
             Err(FileDecoderError::Format(_))
@@ -632,7 +652,10 @@ mod tests {
             metric_blob(&doc! { "data": "bytes" }),
             Err(FileDecoderError::Format(_))
         ));
-        assert!(matches!(metric_blob(&doc! {}), Err(FileDecoderError::Format(_))));
+        assert!(matches!(
+            metric_blob(&doc! {}),
+            Err(FileDecoderError::Format(_))
+        ));
     }
 
     #[test]
@@ -696,7 +719,10 @@ mod tests {
                 doc: doc! { "oid": bson::oid::ObjectId::from_bytes([0xab; 12]) },
             }],
             metadata_deltas: vec![MetadataDelta {
-                id: Some(Bson::Timestamp(bson::Timestamp { time: 1, increment: 2 })),
+                id: Some(Bson::Timestamp(bson::Timestamp {
+                    time: 1,
+                    increment: 2,
+                })),
                 count: 5,
                 doc: doc! { "big": i64::MAX },
             }],
@@ -725,7 +751,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert!(json["metadata"][0]["_id"].is_null());
-        assert_eq!(json["metadata"][0]["doc"]["oid"]["$oid"], "abababababababababababab");
+        assert_eq!(
+            json["metadata"][0]["doc"]["oid"]["$oid"],
+            "abababababababababababab"
+        );
         assert_eq!(json["metadataDeltas"][0]["_id"]["$timestamp"]["t"], 1);
         assert_eq!(json["metadataDeltas"][0]["_id"]["$timestamp"]["i"], 2);
         assert_eq!(json["metadataDeltas"][0]["count"], 5);

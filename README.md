@@ -41,8 +41,10 @@ is a sparse diff. `documentCount` counts every BSON document in the
 archive. `skippedChunkTypes` lists type numbers that were skipped.
 `metrics` is the Parquet column names, in field order. `metricTypes`
 names the compressor rule for each column (`int`, `double`, `decimal`,
-`bool`, `date`, `timestampSeconds`, `timestampIncrement`). The column
-values stay the `u64` bit patterns those rules produce.
+`bool`, `date`, `timestampSeconds`, `timestampIncrement`). `number` is a
+column whose chunks store the field as more than one numeric type, which
+the server allows without a schema change. The column values stay the
+`u64` bit patterns those rules produce.
 
 `Archive::decode` takes a predicate, `|name| ...`, and passes every
 name through it once while that metric's deltas are consumed. The

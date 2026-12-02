@@ -128,7 +128,8 @@ mod tests {
 
     #[test]
     fn written_parquet_reads_back_with_nulls() {
-        let path = std::env::temp_dir().join(format!("ftdc-rs-export-{}.parquet", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("ftdc-rs-export-{}.parquet", std::process::id()));
         let mut metrics = IndexMap::new();
         metrics.insert("b".to_string(), column(vec![Some(7), None]));
         metrics.insert("a".to_string(), column(vec![None, Some(u64::MAX)]));
@@ -144,7 +145,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["b", "a"]);
         assert_eq!(frame.column("b").unwrap().u64().unwrap().get(1), None);
-        assert_eq!(frame.column("a").unwrap().u64().unwrap().get(1), Some(u64::MAX));
+        assert_eq!(
+            frame.column("a").unwrap().u64().unwrap().get(1),
+            Some(u64::MAX)
+        );
     }
 
     #[test]

@@ -331,17 +331,25 @@ pub(crate) fn append_chunk(
         }
         if let Some(index) = merged.get_index_of(&name) {
             let (_, existing) = merged.get_index_mut(index).expect("index just found");
-            // The kind is fixed by the chunk that introduced the name.
-            // A later chunk that walks the same path as a different BSON
-            // type would make the sidecar describe every row as the first
-            // kind. The samples are still u64 either way; the mismatch
-            // means the reference documents disagree about the field.
+            // The server's schema check (`util.cpp`) lets any numeric type
+            // follow any other in the same field, so int in one chunk and
+            // double in the next is a valid file. The column is then
+            // `Number`. Any other change is a schema change: the server
+            // closed the chunk, and the new chunk reuses the name with
+            // another type. The first kind stays, with a warning, because
+            // one kind cannot describe both halves of the column.
             if existing.kind != kind {
-                return Err(FileDecoderError::format(format!(
-                    "metric '{name}' is {} in an earlier chunk and {} in this chunk",
-                    existing.kind.as_str(),
-                    kind.as_str()
-                )));
+                if existing.kind.is_numeric() && kind.is_numeric() {
+                    existing.kind = MetricKind::Number;
+                } else {
+                    log::warn!(
+                        "metric '{name}' is {} in an earlier chunk and {} in a later one; \
+                         its type stays {}",
+                        existing.kind.as_str(),
+                        kind.as_str(),
+                        existing.kind.as_str()
+                    );
+                }
             }
             existing.values.extend(samples.into_iter().map(Some));
             seen[index] = true;
@@ -370,7 +378,12 @@ mod tests {
     use std::io::Write;
 
     /// Inflated chunk: reference document, the two header words, then `tail`.
-    fn payload(reference: &bson::Document, metric_count: u32, sample_count: u32, tail: &[u8]) -> Vec<u8> {
+    fn payload(
+        reference: &bson::Document,
+        metric_count: u32,
+        sample_count: u32,
+        tail: &[u8],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         reference.to_writer(&mut out).unwrap();
         out.extend_from_slice(&metric_count.to_le_bytes());
@@ -399,7 +412,10 @@ mod tests {
     #[test]
     fn inflate_round_trips_and_checks_the_declared_length() {
         let data = b"hello ftdc".repeat(50);
-        assert_eq!(inflate_owned(&blob(data.len() as u32, &data)).unwrap(), data);
+        assert_eq!(
+            inflate_owned(&blob(data.len() as u32, &data)).unwrap(),
+            data
+        );
 
         let err = inflate_owned(&blob(data.len() as u32 + 1, &data)).unwrap_err();
         assert!(matches!(err, FileDecoderError::Inflate(_)), "{err}");
@@ -440,7 +456,10 @@ mod tests {
 
     #[test]
     fn header_rejects_truncation_and_tiny_lengths() {
-        assert!(matches!(read_header(&[]), Err(FileDecoderError::Truncated(_))));
+        assert!(matches!(
+            read_header(&[]),
+            Err(FileDecoderError::Truncated(_))
+        ));
         assert!(matches!(
             read_header(&[5, 0, 0]),
             Err(FileDecoderError::Truncated(_))
@@ -449,18 +468,27 @@ mod tests {
         // Length below the BSON minimum of 5.
         let mut tiny = 4u32.to_le_bytes().to_vec();
         tiny.extend_from_slice(&[0u8; 16]);
-        assert!(matches!(read_header(&tiny), Err(FileDecoderError::Truncated(_))));
+        assert!(matches!(
+            read_header(&tiny),
+            Err(FileDecoderError::Truncated(_))
+        ));
 
         // Reference present, but only four of the eight header bytes.
         let reference = bson::doc! { "a": 1i32 };
         let mut cut = payload(&reference, 1, 0, &[]);
         cut.truncate(cut.len() - 4);
-        assert!(matches!(read_header(&cut), Err(FileDecoderError::Truncated(_))));
+        assert!(matches!(
+            read_header(&cut),
+            Err(FileDecoderError::Truncated(_))
+        ));
 
         // A document length that points past the buffer.
         let mut lying = 1_000u32.to_le_bytes().to_vec();
         lying.extend_from_slice(&[0u8; 20]);
-        assert!(matches!(read_header(&lying), Err(FileDecoderError::Truncated(_))));
+        assert!(matches!(
+            read_header(&lying),
+            Err(FileDecoderError::Truncated(_))
+        ));
     }
 
     #[test]
@@ -483,11 +511,17 @@ mod tests {
         // One metric, four billion samples: a few bytes of zero runs
         // would otherwise reserve 32 GB.
         let wide = payload(&reference, 1, u32::MAX - 1, &[]);
-        assert!(matches!(read_header(&wide), Err(FileDecoderError::SizeLimit(_))));
+        assert!(matches!(
+            read_header(&wide),
+            Err(FileDecoderError::SizeLimit(_))
+        ));
 
         // The product must not overflow into a small number.
         let huge = payload(&reference, u32::MAX, u32::MAX, &[]);
-        assert!(matches!(read_header(&huge), Err(FileDecoderError::SizeLimit(_))));
+        assert!(matches!(
+            read_header(&huge),
+            Err(FileDecoderError::SizeLimit(_))
+        ));
     }
 
     #[test]
@@ -534,7 +568,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(height, 3);
-        assert_eq!(asked, ["a", "b"], "keep runs once per metric, in walk order");
+        assert_eq!(
+            asked,
+            ["a", "b"],
+            "keep runs once per metric, in walk order"
+        );
         assert_eq!(metrics[0].data, None);
         assert_eq!(metrics[1].data, Some(vec![100, 110, 130]));
     }
@@ -593,8 +631,14 @@ mod tests {
 
         assert_eq!(rows, 5);
         assert_eq!(merged.keys().collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(merged["a"], column(&[Some(1), Some(2), None, Some(6), Some(7)]));
-        assert_eq!(merged["b"], column(&[None, None, Some(3), Some(4), Some(5)]));
+        assert_eq!(
+            merged["a"],
+            column(&[Some(1), Some(2), None, Some(6), Some(7)])
+        );
+        assert_eq!(
+            merged["b"],
+            column(&[None, None, Some(3), Some(4), Some(5)])
+        );
     }
 
     #[test]
@@ -615,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn append_chunk_rejects_ragged_columns_and_kind_changes() {
+    fn append_chunk_rejects_ragged_columns() {
         let mut merged = IndexMap::new();
         let mut rows = 0;
         let err = append_chunk(
@@ -626,24 +670,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, FileDecoderError::Ragged(_)), "{err}");
+    }
 
+    /// Append one single-row chunk per kind to one name and return the
+    /// column's final kind.
+    fn kind_after(kinds: &[MetricKind]) -> MetricKind {
         let mut merged = IndexMap::new();
         let mut rows = 0;
-        append_chunk(
-            &mut merged,
-            &mut rows,
-            vec![("t".into(), MetricKind::Date, vec![1])],
-            1,
-        )
-        .unwrap();
-        let err = append_chunk(
-            &mut merged,
-            &mut rows,
-            vec![("t".into(), MetricKind::Int, vec![2])],
-            1,
-        )
-        .unwrap_err();
-        assert!(matches!(err, FileDecoderError::Format(_)), "{err}");
-        assert!(err.to_string().contains("date"), "{err}");
+        for (sample, kind) in kinds.iter().enumerate() {
+            append_chunk(
+                &mut merged,
+                &mut rows,
+                vec![("n".into(), *kind, vec![sample as u64])],
+                1,
+            )
+            .unwrap();
+        }
+        assert_eq!(merged["n"].values.len(), kinds.len());
+        merged["n"].kind
+    }
+
+    #[test]
+    fn mixed_numeric_kinds_become_number() {
+        use MetricKind::*;
+        assert_eq!(kind_after(&[Int, Int]), Int);
+        assert_eq!(kind_after(&[Int, Double]), Number);
+        assert_eq!(kind_after(&[Double, Decimal]), Number);
+        // Number absorbs any later numeric kind, and stays Number when
+        // the original kind comes back.
+        assert_eq!(kind_after(&[Int, Double, Int]), Number);
+        assert_eq!(kind_after(&[Decimal, Int, Double, Decimal]), Number);
+    }
+
+    #[test]
+    fn non_numeric_kind_changes_keep_the_first_kind() {
+        use MetricKind::*;
+        assert_eq!(kind_after(&[Date, Int]), Date);
+        assert_eq!(kind_after(&[Int, Bool]), Int);
+        assert_eq!(kind_after(&[Bool, Date]), Bool);
+        // A numeric mix after a non-numeric change is still a mix.
+        assert_eq!(kind_after(&[Int, Bool, Double]), Number);
     }
 }

@@ -50,11 +50,19 @@ use bson::{Bson, Document};
 /// conversion is the decimal truncation, not the double arm and not an
 /// integer load. A timestamp is two columns, seconds then increment, and
 /// the two kinds stay in that order.
+///
+/// [`MetricKind::Number`] never comes from one reference document. It is
+/// the kind of a column whose chunks disagree about which numeric type
+/// the field is. The server's schema check lets any numeric type follow
+/// any other without starting a new chunk, so one field can be an int in
+/// one chunk's reference and a double in the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricKind {
     Double,
     Int,
     Decimal,
+    /// More than one of `Double`, `Int`, and `Decimal`, across chunks.
+    Number,
     Bool,
     Date,
     TimestampSeconds,
@@ -67,11 +75,21 @@ impl MetricKind {
             Self::Double => "double",
             Self::Int => "int",
             Self::Decimal => "decimal",
+            Self::Number => "number",
             Self::Bool => "bool",
             Self::Date => "date",
             Self::TimestampSeconds => "timestampSeconds",
             Self::TimestampIncrement => "timestampIncrement",
         }
+    }
+
+    /// A kind the server's schema check treats as numeric. Any numeric
+    /// type may follow any other in the same field.
+    pub fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            Self::Double | Self::Int | Self::Decimal | Self::Number
+        )
     }
 }
 
@@ -79,8 +97,10 @@ impl MetricKind {
 ///
 /// `values` are the `u64` bit patterns. A missing sample is `None`. `kind`
 /// is taken from the chunk that introduced the name. A later chunk that
-/// classifies the same name with a different kind is an error: the sidecar
-/// would otherwise describe the column as something the later samples are not.
+/// gives the same name a different numeric kind turns the column into
+/// [`MetricKind::Number`]. Any other change keeps the first kind, and a
+/// warning is logged: the server closes the chunk on that schema change,
+/// so the file is valid, but one kind cannot describe the whole column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricColumn {
     pub kind: MetricKind,
@@ -441,6 +461,7 @@ mod tests {
             MetricKind::Double,
             MetricKind::Int,
             MetricKind::Decimal,
+            MetricKind::Number,
             MetricKind::Bool,
             MetricKind::Date,
             MetricKind::TimestampSeconds,
@@ -455,6 +476,7 @@ mod tests {
                 "double",
                 "int",
                 "decimal",
+                "number",
                 "bool",
                 "date",
                 "timestampSeconds",
@@ -507,7 +529,11 @@ mod tests {
             got,
             [
                 ("neg32".to_string(), u64::MAX, MetricKind::Int),
-                ("min32".to_string(), i64::from(i32::MIN) as u64, MetricKind::Int),
+                (
+                    "min32".to_string(),
+                    i64::from(i32::MIN) as u64,
+                    MetricKind::Int
+                ),
                 ("neg64".to_string(), (-2i64) as u64, MetricKind::Int),
                 ("max64".to_string(), i64::MAX as u64, MetricKind::Int),
                 ("f".to_string(), 0, MetricKind::Bool),
@@ -632,7 +658,10 @@ mod tests {
     #[test]
     fn decimal_walk_uses_the_decimal_kind() {
         let got = walk(doc! { "d": decimal("-3.7") });
-        assert_eq!(got, [("d".to_string(), (-3i64) as u64, MetricKind::Decimal)]);
+        assert_eq!(
+            got,
+            [("d".to_string(), (-3i64) as u64, MetricKind::Decimal)]
+        );
     }
 
     #[test]
@@ -645,7 +674,9 @@ mod tests {
     #[test]
     fn meta_data_reads_only_the_reference_document() {
         let mut buffer = Vec::new();
-        doc! { "a": 1i32, "b": 2i64 }.to_writer(&mut buffer).unwrap();
+        doc! { "a": 1i32, "b": 2i64 }
+            .to_writer(&mut buffer)
+            .unwrap();
         buffer.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0]);
         let metrics = extract_metric_meta_data(&buffer).unwrap();
         let names: Vec<&str> = metrics.iter().map(|metric| metric.name.as_str()).collect();

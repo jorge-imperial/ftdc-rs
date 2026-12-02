@@ -121,7 +121,9 @@ pub fn sample_archive() -> Vec<u8> {
 pub fn read_parquet(path: &Path) -> polars::prelude::DataFrame {
     use polars::prelude::SerReader;
     let mut file = std::fs::File::open(path).unwrap();
-    polars::prelude::ParquetReader::new(&mut file).finish().unwrap()
+    polars::prelude::ParquetReader::new(&mut file)
+        .finish()
+        .unwrap()
 }
 
 pub fn column_names(frame: &polars::prelude::DataFrame) -> Vec<String> {

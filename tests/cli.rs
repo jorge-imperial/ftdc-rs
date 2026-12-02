@@ -46,7 +46,11 @@ fn directory_converts_only_metrics_files_and_writes_sidecars() {
     let input = TempDir::new("cli-dir");
     let output = TempDir::new("cli-dir-out");
     std::fs::write(input.path().join("metrics.interim"), sample_archive()).unwrap();
-    std::fs::write(input.path().join("metrics.2025-01-01T00-00-00Z-00000"), sample_archive()).unwrap();
+    std::fs::write(
+        input.path().join("metrics.2025-01-01T00-00-00Z-00000"),
+        sample_archive(),
+    )
+    .unwrap();
     std::fs::write(input.path().join("notes.txt"), b"not an archive").unwrap();
 
     let result = run(&[
@@ -88,7 +92,14 @@ fn filter_keeps_matching_columns() {
     let file = input.path().join("metrics.interim");
     std::fs::write(&file, sample_archive()).unwrap();
 
-    let result = run(&[os("-p"), os(&file), os("-o"), os(output.path()), os("-f"), os("^x$")]);
+    let result = run(&[
+        os("-p"),
+        os(&file),
+        os("-o"),
+        os(output.path()),
+        os("-f"),
+        os("^x$"),
+    ]);
     assert!(result.status.success(), "{}", stderr(&result));
     let frame = read_parquet(&output.path().join("metrics.interim.parquet"));
     assert_eq!(column_names(&frame), ["x"]);
@@ -106,7 +117,10 @@ fn info_prints_file_details() {
     let result = run(&[os("-p"), os(&file), os("-o"), os(output.path()), os("-i")]);
     assert!(result.status.success(), "{}", stderr(&result));
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains(&format!("Size: {} bytes", bytes.len())), "{stdout}");
+    assert!(
+        stdout.contains(&format!("Size: {} bytes", bytes.len())),
+        "{stdout}"
+    );
     assert!(stdout.contains("Successfully written"), "{stdout}");
 }
 
@@ -117,9 +131,20 @@ fn invalid_filter_fails_before_writing() {
     let file = input.path().join("metrics.interim");
     std::fs::write(&file, sample_archive()).unwrap();
 
-    let result = run(&[os("-p"), os(&file), os("-o"), os(output.path()), os("-f"), os("(")]);
+    let result = run(&[
+        os("-p"),
+        os(&file),
+        os("-o"),
+        os(output.path()),
+        os("-f"),
+        os("("),
+    ]);
     assert!(!result.status.success());
-    assert!(stderr(&result).contains("invalid --filter"), "{}", stderr(&result));
+    assert!(
+        stderr(&result).contains("invalid --filter"),
+        "{}",
+        stderr(&result)
+    );
     assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
 }
 
@@ -129,7 +154,11 @@ fn directory_without_metrics_files_fails() {
     std::fs::write(input.path().join("readme"), b"").unwrap();
     let result = run(&[os("-p"), os(input.path())]);
     assert!(!result.status.success());
-    assert!(stderr(&result).contains("no metrics.* files"), "{}", stderr(&result));
+    assert!(
+        stderr(&result).contains("no metrics.* files"),
+        "{}",
+        stderr(&result)
+    );
 }
 
 #[test]
@@ -142,7 +171,11 @@ fn missing_input_fails() {
         os(output.path()),
     ]);
     assert!(!result.status.success());
-    assert!(stderr(&result).contains("failed to open"), "{}", stderr(&result));
+    assert!(
+        stderr(&result).contains("failed to open"),
+        "{}",
+        stderr(&result)
+    );
 }
 
 #[test]
